@@ -72,7 +72,6 @@ public:
             DWORD got = 0;
             BOOL ok = ReadFile(hPipe_, chunk, sizeof(chunk), &got, nullptr);
             if (!ok || got == 0) {
-                // Помічник закрив канал або впав (ERROR_BROKEN_PIPE / EOF)
                 close_unlocked();
                 return false;
             }
@@ -126,7 +125,6 @@ struct ClientSession {
     std::set<std::string> rooms;
 };
 
-// Потокобезпечне відправлення повного рядка в TCP-сокет
 bool send_line(const std::shared_ptr<ClientSession>& session, const std::string& line) {
     std::lock_guard<std::mutex> lock(session->send_mtx);
     if (session->sock == INVALID_SOCKET) {
@@ -149,8 +147,15 @@ bool send_line(const std::shared_ptr<ClientSession>& session, const std::string&
     return true;
 }
 
+void broadcast_event(const std::vector<std::shared_ptr<ClientSession>>& targets,
+    const std::string& evt_line) {
+    for (const auto& target : targets) {
+        send_line(target, evt_line);
+    }
+}
+
 // ============================================================================
-// 3. Глобальний стан сервера та обробка команд
+// 3. Глобальний стан сервера та обробка команд Варіанта 6
 // ============================================================================
 std::mutex g_state_mtx;
 std::unordered_map<std::string, std::shared_ptr<ClientSession>> g_clients;
@@ -164,21 +169,56 @@ bool is_positive_int(const std::string& s) {
     return s != "0";
 }
 
-void remove_client(const std::shared_ptr<ClientSession>& session) {
-    std::lock_guard<std::mutex> lock(g_state_mtx);
-    if (!session->client_id.empty()) {
-        auto it = g_clients.find(session->client_id);
-        if (it != g_clients.end() && it->second == session) {
-            g_clients.erase(it);
+// Викликати ТІЛЬКИ під захопленим g_state_mtx
+std::vector<std::shared_ptr<ClientSession>> get_room_members_unlocked(
+    const std::string& room,
+    const std::shared_ptr<ClientSession>& exclude = nullptr) {
+    std::vector<std::shared_ptr<ClientSession>> members;
+    for (const auto& kv : g_clients) {
+        const auto& cli = kv.second;
+        if (cli != exclude && cli->rooms.count(room) > 0) {
+            members.push_back(cli);
         }
     }
-    session->rooms.clear();
+    return members;
 }
 
-// Повертає false, якщо клієнт надіслав QUIT і сеанс треба закрити
+// Видаляє клієнта зі списку активних і розсилає EVT;LEAVE у всі його кімнати
+void remove_client(const std::shared_ptr<ClientSession>& session) {
+    std::vector<std::pair<std::string, std::vector<std::shared_ptr<ClientSession>>>> notifications;
+    std::string cid;
+
+    {
+        std::lock_guard<std::mutex> lock(g_state_mtx);
+        cid = session->client_id;
+        if (!cid.empty()) {
+            auto it = g_clients.find(cid);
+            if (it != g_clients.end() && it->second == session) {
+                g_clients.erase(it);
+            }
+        }
+
+        if (!cid.empty()) {
+            for (const auto& room : session->rooms) {
+                auto recipients = get_room_members_unlocked(room, session);
+                if (!recipients.empty()) {
+                    notifications.emplace_back(room, std::move(recipients));
+                }
+            }
+        }
+        session->rooms.clear();
+    }
+
+    // Розсилаємо EVT;LEAVE за межами g_state_mtx
+    for (const auto& item : notifications) {
+        std::string evt = "EVT;LEAVE;" + item.first + ";" + cid;
+        broadcast_event(item.second, evt);
+        lab7::log_journal("server", cid, "EVT", "LEAVE_" + item.first, "BROADCAST");
+    }
+}
+
 bool process_request(const std::shared_ptr<ClientSession>& session, const std::string& raw_line) {
     auto parts = lab7::split_fields(raw_line, ';');
-    // Мінімальний формат: REQ;<req_id>;<client_id>;<OP>
     if (parts.size() < 4 || parts[0] != "REQ" || !is_positive_int(parts[1]) || parts[2].empty()) {
         std::string req_id = (parts.size() >= 2 && is_positive_int(parts[1])) ? parts[1] : "0";
         send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
@@ -190,7 +230,7 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
     const std::string& cid = parts[2];
     const std::string& op = parts[3];
 
-    // Обробка HELLO
+    // 1. HELLO
     if (op == "HELLO") {
         if (parts.size() != 4) {
             send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
@@ -216,7 +256,6 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
         return true;
     }
 
-    // Усі інші команди дозволені лише після HELLO і з власним client_id
     if (!session->authenticated) {
         send_line(session, "RES;" + req_id + ";ERR;BAD_STATE");
         lab7::log_journal("server", cid, req_id, op, "ERR;BAD_STATE");
@@ -227,7 +266,7 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
         return true;
     }
 
-    // Обробка PROBE (наскрізна перевірка через HistoryService)
+    // 2. PROBE <token>
     if (op == "PROBE") {
         if (parts.size() != 5 || parts[4].empty()) {
             send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
@@ -244,7 +283,168 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
         return true;
     }
 
-    // Обробка QUIT
+    // 3. JOIN <room>
+    if (op == "JOIN") {
+        if (parts.size() != 5 || parts[4].empty()) {
+            send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
+            return true;
+        }
+        const std::string& room = parts[4];
+        if (!lab7::is_valid_room(room)) {
+            send_line(session, "RES;" + req_id + ";ERR;NOT_FOUND");
+            lab7::log_journal("server", cid, req_id, "JOIN_" + room, "ERR;NOT_FOUND");
+            return true;
+        }
+
+        std::vector<std::shared_ptr<ClientSession>> recipients;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mtx);
+            if (session->rooms.count(room) > 0) {
+                send_line(session, "RES;" + req_id + ";ERR;DUPLICATE");
+                lab7::log_journal("server", cid, req_id, "JOIN_" + room, "ERR;DUPLICATE");
+                return true;
+            }
+            session->rooms.insert(room);
+            recipients = get_room_members_unlocked(room, session);
+        }
+
+        send_line(session, "RES;" + req_id + ";OK;JOINED;" + room);
+        broadcast_event(recipients, "EVT;JOIN;" + room + ";" + cid);
+        lab7::log_journal("server", cid, req_id, "JOIN_" + room, "OK");
+        return true;
+    }
+
+    // 4. LEAVE <room>
+    if (op == "LEAVE") {
+        if (parts.size() != 5 || parts[4].empty()) {
+            send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
+            return true;
+        }
+        const std::string& room = parts[4];
+        if (!lab7::is_valid_room(room)) {
+            send_line(session, "RES;" + req_id + ";ERR;NOT_FOUND");
+            lab7::log_journal("server", cid, req_id, "LEAVE_" + room, "ERR;NOT_FOUND");
+            return true;
+        }
+
+        std::vector<std::shared_ptr<ClientSession>> recipients;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mtx);
+            if (session->rooms.count(room) == 0) {
+                send_line(session, "RES;" + req_id + ";ERR;CONFLICT");
+                lab7::log_journal("server", cid, req_id, "LEAVE_" + room, "ERR;CONFLICT");
+                return true;
+            }
+            session->rooms.erase(room);
+            recipients = get_room_members_unlocked(room, session);
+        }
+
+        send_line(session, "RES;" + req_id + ";OK;LEFT;" + room);
+        broadcast_event(recipients, "EVT;LEAVE;" + room + ";" + cid);
+        lab7::log_journal("server", cid, req_id, "LEAVE_" + room, "OK");
+        return true;
+    }
+
+    // 5. SEND <msg_id> <room> <text>
+    if (op == "SEND") {
+        if (parts.size() != 7 || parts[4].empty() || parts[5].empty()) {
+            send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
+            return true;
+        }
+        const std::string& msg_id = parts[4];
+        const std::string& room = parts[5];
+        const std::string& text = parts[6];
+
+        if (text.empty() || text.size() > lab7::MAX_TEXT_LEN) {
+            send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
+            lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;BAD_REQUEST");
+            return true;
+        }
+        if (!lab7::is_valid_room(room)) {
+            send_line(session, "RES;" + req_id + ";ERR;NOT_FOUND");
+            lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;NOT_FOUND");
+            return true;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_state_mtx);
+            if (session->rooms.count(room) == 0) {
+                send_line(session, "RES;" + req_id + ";ERR;CONFLICT");
+                lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;CONFLICT");
+                return true;
+            }
+        }
+
+        // Спочатку фіксуємо повідомлення в HistoryService і чекаємо ACK
+        std::string ts = lab7::now_timestamp();
+        std::string pipe_cmd = "SAVE;" + ts + ";" + room + ";" + msg_id + ";" + cid + ";" + text;
+        std::string pipe_reply;
+
+        if (!g_history_pipe.request(pipe_cmd, pipe_reply)) {
+            send_line(session, "RES;" + req_id + ";ERR;HELPER_ERROR");
+            lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;HELPER_ERROR");
+            return true;
+        }
+        if (pipe_reply == "ERR;DUPLICATE") {
+            send_line(session, "RES;" + req_id + ";ERR;DUPLICATE");
+            lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;DUPLICATE");
+            return true;
+        }
+        if (pipe_reply != "ACK;" + msg_id) {
+            send_line(session, "RES;" + req_id + ";ERR;HELPER_ERROR");
+            lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "ERR;HELPER_ERROR");
+            return true;
+        }
+
+        // Після ACK розсилаємо подію іншим активним учасникам кімнати
+        std::vector<std::shared_ptr<ClientSession>> recipients;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mtx);
+            recipients = get_room_members_unlocked(room, session);
+        }
+
+        send_line(session, "RES;" + req_id + ";OK;SENT;" + msg_id);
+        broadcast_event(recipients, "EVT;MESSAGE;" + room + ";" + msg_id + ";" + cid + ";" + text);
+        lab7::log_journal("server", cid, req_id, "SEND_" + msg_id, "OK");
+        return true;
+    }
+
+    // 6. HISTORY <room>
+    if (op == "HISTORY") {
+        if (parts.size() != 5 || parts[4].empty()) {
+            send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
+            return true;
+        }
+        const std::string& room = parts[4];
+        if (!lab7::is_valid_room(room)) {
+            send_line(session, "RES;" + req_id + ";ERR;NOT_FOUND");
+            lab7::log_journal("server", cid, req_id, "HISTORY_" + room, "ERR;NOT_FOUND");
+            return true;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_state_mtx);
+            if (session->rooms.count(room) == 0) {
+                send_line(session, "RES;" + req_id + ";ERR;CONFLICT");
+                lab7::log_journal("server", cid, req_id, "HISTORY_" + room, "ERR;CONFLICT");
+                return true;
+            }
+        }
+
+        std::string pipe_reply;
+        if (!g_history_pipe.request("GET;" + room, pipe_reply) || pipe_reply.rfind("DATA;", 0) != 0) {
+            send_line(session, "RES;" + req_id + ";ERR;HELPER_ERROR");
+            lab7::log_journal("server", cid, req_id, "HISTORY_" + room, "ERR;HELPER_ERROR");
+            return true;
+        }
+
+        std::string history_payload = pipe_reply.substr(5); // Після "DATA;"
+        send_line(session, "RES;" + req_id + ";OK;" + history_payload);
+        lab7::log_journal("server", cid, req_id, "HISTORY_" + room, "OK");
+        return true;
+    }
+
+    // 7. QUIT
     if (op == "QUIT") {
         if (parts.size() != 4) {
             send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
@@ -253,12 +453,6 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
         send_line(session, "RES;" + req_id + ";OK;BYE");
         lab7::log_journal("server", cid, req_id, "QUIT", "OK");
         return false;
-    }
-
-    // Команди варіанта 6 (JOIN, LEAVE, SEND, HISTORY) додамо на Кроці 2
-    if (op == "JOIN" || op == "LEAVE" || op == "SEND" || op == "HISTORY") {
-        send_line(session, "RES;" + req_id + ";ERR;BAD_STATE");
-        return true;
     }
 
     send_line(session, "RES;" + req_id + ";ERR;UNKNOWN_OP");
@@ -276,7 +470,6 @@ void handle_client_thread(SOCKET client_sock) {
     while (true) {
         int got = recv(client_sock, temp, sizeof(temp), 0);
         if (got <= 0) {
-            // Клієнт закрив з'єднання (EOF) або стався розрив
             break;
         }
         recv_buf.append(temp, got);
