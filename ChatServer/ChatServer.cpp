@@ -1,8 +1,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <psapi.h>
 
 #include <atomic>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -15,6 +17,96 @@
 #include "../Common/protocol.h"
 
 #pragma comment(lib, "Ws2_32.lib")
+#pragma comment(lib, "Psapi.lib")
+
+// ============================================================================
+// 0. Метрики продуктивності сервера для експерименту T7 (CPU та RAM)
+// ============================================================================
+double get_process_cpu_ms() {
+    FILETIME ft_create{}, ft_exit{}, ft_kernel{}, ft_user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &ft_create, &ft_exit, &ft_kernel, &ft_user)) {
+        return 0.0;
+    }
+    ULARGE_INTEGER k{}, u{};
+    k.LowPart = ft_kernel.dwLowDateTime;
+    k.HighPart = ft_kernel.dwHighDateTime;
+    u.LowPart = ft_user.dwLowDateTime;
+    u.HighPart = ft_user.dwHighDateTime;
+    // FILETIME вимірюється в інтервалах по 100 нс (10 000 інтервалів = 1 мс)
+    return static_cast<double>(k.QuadPart + u.QuadPart) / 10000.0;
+}
+
+size_t get_working_set_kb() {
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return 0;
+    }
+    return pmc.WorkingSetSize / 1024;
+}
+
+struct ServerMetrics {
+    std::mutex mtx;
+    size_t probe_count = 0;
+    double batch_start_cpu_ms = 0.0;
+    double batch_end_cpu_ms = 0.0;
+    size_t batch_end_ram_kb = 0;
+    double manual_start_cpu_ms = 0.0;
+
+    void reset() {
+        std::lock_guard<std::mutex> lock(mtx);
+        probe_count = 0;
+        batch_start_cpu_ms = 0.0;
+        batch_end_cpu_ms = 0.0;
+        batch_end_ram_kb = get_working_set_kb();
+        manual_start_cpu_ms = get_process_cpu_ms();
+    }
+
+    void record_probe_start() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (probe_count == 0) {
+            batch_start_cpu_ms = get_process_cpu_ms();
+        }
+    }
+
+    void record_probe_end() {
+        std::lock_guard<std::mutex> lock(mtx);
+        ++probe_count;
+        batch_end_cpu_ms = get_process_cpu_ms();
+        batch_end_ram_kb = get_working_set_kb();
+    }
+
+    void print_and_reset(size_t active_clients) {
+        std::lock_guard<std::mutex> lock(mtx);
+        double now_cpu = get_process_cpu_ms();
+        size_t now_ram = get_working_set_kb();
+        double batch_cpu = (probe_count > 0) ? (batch_end_cpu_ms - batch_start_cpu_ms) : 0.0;
+        double manual_cpu = now_cpu - manual_start_cpu_ms;
+
+        char buf[512];
+        std::snprintf(
+            buf, sizeof(buf),
+            "\n--- [T7 SERVER METRICS] ---\n"
+            "Active clients          : %zu\n"
+            "PROBE requests in batch : %zu\n"
+            "CPU (1st..last PROBE)   : %.3f ms\n"
+            "CPU (since last Enter)  : %.3f ms\n"
+            "RAM after last PROBE    : %zu KB (WorkingSet)\n"
+            "RAM current             : %zu KB (WorkingSet)\n"
+            "Counters reset for next run.\n"
+            "---------------------------\n",
+            active_clients, probe_count, batch_cpu, manual_cpu, batch_end_ram_kb, now_ram
+        );
+        std::cout << buf;
+
+        probe_count = 0;
+        batch_start_cpu_ms = 0.0;
+        batch_end_cpu_ms = 0.0;
+        batch_end_ram_kb = now_ram;
+        manual_start_cpu_ms = now_cpu;
+    }
+};
+
+ServerMetrics g_metrics;
 
 // ============================================================================
 // 1. Клієнт Named Pipe для зв'язку з процесом HistoryService (IPC № 2)
@@ -31,7 +123,6 @@ public:
         return ensure_connected_unlocked();
     }
 
-    // Синхронний обмін "запит -> відповідь" із серіалізацією через pipe_mtx_
     bool request(const std::string& cmd, std::string& reply) {
         std::lock_guard<std::mutex> lock(pipe_mtx_);
         if (!ensure_connected_unlocked()) {
@@ -56,7 +147,6 @@ public:
             total_written += written;
         }
 
-        // Читаємо відповідь до символу '\n'
         while (true) {
             size_t nl = recv_buf_.find('\n');
             if (nl != std::string::npos) {
@@ -121,7 +211,7 @@ struct ClientSession {
     SOCKET sock = INVALID_SOCKET;
     std::string client_id;
     bool authenticated = false;
-    std::mutex send_mtx; // Захищає запис у сокет від перемішування RES та EVT
+    std::mutex send_mtx;
     std::set<std::string> rooms;
 };
 
@@ -169,7 +259,6 @@ bool is_positive_int(const std::string& s) {
     return s != "0";
 }
 
-// Викликати ТІЛЬКИ під захопленим g_state_mtx
 std::vector<std::shared_ptr<ClientSession>> get_room_members_unlocked(
     const std::string& room,
     const std::shared_ptr<ClientSession>& exclude = nullptr) {
@@ -183,7 +272,6 @@ std::vector<std::shared_ptr<ClientSession>> get_room_members_unlocked(
     return members;
 }
 
-// Видаляє клієнта зі списку активних і розсилає EVT;LEAVE у всі його кімнати
 void remove_client(const std::shared_ptr<ClientSession>& session) {
     std::vector<std::pair<std::string, std::vector<std::shared_ptr<ClientSession>>>> notifications;
     std::string cid;
@@ -209,7 +297,6 @@ void remove_client(const std::shared_ptr<ClientSession>& session) {
         session->rooms.clear();
     }
 
-    // Розсилаємо EVT;LEAVE за межами g_state_mtx
     for (const auto& item : notifications) {
         std::string evt = "EVT;LEAVE;" + item.first + ";" + cid;
         broadcast_event(item.second, evt);
@@ -272,6 +359,8 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
             send_line(session, "RES;" + req_id + ";ERR;BAD_REQUEST");
             return true;
         }
+        g_metrics.record_probe_start();
+
         std::string pipe_reply;
         if (!g_history_pipe.request("PROBE;" + parts[4], pipe_reply) || pipe_reply != "ACK;" + parts[4]) {
             send_line(session, "RES;" + req_id + ";ERR;HELPER_ERROR");
@@ -279,6 +368,7 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
             return true;
         }
         send_line(session, "RES;" + req_id + ";OK;" + parts[4]);
+        g_metrics.record_probe_end();
         lab7::log_journal("server", cid, req_id, "PROBE", "OK");
         return true;
     }
@@ -375,7 +465,6 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
             }
         }
 
-        // Спочатку фіксуємо повідомлення в HistoryService і чекаємо ACK
         std::string ts = lab7::now_timestamp();
         std::string pipe_cmd = "SAVE;" + ts + ";" + room + ";" + msg_id + ";" + cid + ";" + text;
         std::string pipe_reply;
@@ -396,7 +485,6 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
             return true;
         }
 
-        // Після ACK розсилаємо подію іншим активним учасникам кімнати
         std::vector<std::shared_ptr<ClientSession>> recipients;
         {
             std::lock_guard<std::mutex> lock(g_state_mtx);
@@ -438,7 +526,7 @@ bool process_request(const std::shared_ptr<ClientSession>& session, const std::s
             return true;
         }
 
-        std::string history_payload = pipe_reply.substr(5); // Після "DATA;"
+        std::string history_payload = pipe_reply.substr(5);
         send_line(session, "RES;" + req_id + ";OK;" + history_payload);
         lab7::log_journal("server", cid, req_id, "HISTORY_" + room, "OK");
         return true;
@@ -529,8 +617,11 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    g_metrics.reset();
+
     std::cout << "=== ChatServer (Variant 6) ===\n";
     std::cout << "PID: " << GetCurrentProcessId() << "\n";
+    std::cout << "Press [Enter] at any time to print T7 CPU/RAM metrics & reset counters.\n";
 
     if (g_history_pipe.connect_pipe()) {
         std::cout << "[OK] Connected to HistoryService named pipe.\n";
@@ -574,6 +665,19 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[OK] Listening on " << lab7::SERVER_IP << ":" << port << "\n";
     lab7::log_journal("server", "SYSTEM", "0", "START", "PORT_" + std::to_string(port));
+
+    // Окремий потік консолі для виводу CPU/RAM метрик по натисканню Enter
+    std::thread([]() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            size_t count = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_state_mtx);
+                count = g_clients.size();
+            }
+            g_metrics.print_and_reset(count);
+        }
+        }).detach();
 
     while (true) {
         SOCKET client_sock = accept(listen_sock, nullptr, nullptr);
