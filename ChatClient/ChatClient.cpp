@@ -1,12 +1,15 @@
 ﻿#include <winsock2.h>
 #include <ws2tcpip.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,6 +29,31 @@ void print_console(const std::string& msg) {
     std::cout << msg << std::flush;
 }
 
+std::string trim(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start]))) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1]))) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+std::string to_upper(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return s;
+}
+
+bool contains_forbidden_chars(const std::string& s) {
+    return s.find(';') != std::string::npos ||
+           s.find('\r') != std::string::npos ||
+           s.find('\n') != std::string::npos;
+}
+
 struct ClientConfig {
     std::string host = lab7::SERVER_IP;
     int port = lab7::DEFAULT_PORT;
@@ -36,6 +64,21 @@ void print_usage(const char* prog) {
     std::cout
         << "Usage:\n"
         << "  " << prog << " [--host 127.0.0.1] [--port 50707] --id <A|B|C>\n";
+}
+
+void print_interactive_help() {
+    print_console(
+        "\nAvailable commands:\n"
+        "  JOIN <room>                    Join room (study | dev)\n"
+        "  LEAVE <room>                   Leave room\n"
+        "  SEND <msg_id> <room> <text>    Send message (1..80 chars)\n"
+        "  HISTORY <room>                 Get room message history\n"
+        "  PROBE <token>                  End-to-end IPC probe via HistoryService\n"
+        "  RAW <frame>                    Send raw protocol frame (for T4 validation tests)\n"
+        "  HELP                           Show this help\n"
+        "  QUIT                           Disconnect cleanly\n"
+        "  (Any other command is forwarded to server to test ERR;UNKNOWN_OP)\n\n"
+    );
 }
 
 bool parse_args(int argc, char* argv[], ClientConfig& cfg) {
@@ -173,7 +216,7 @@ public:
         }
 
         std::unique_lock<std::mutex> lock(reply_mtx_);
-        bool done = reply_cv_.wait_for(
+        reply_cv_.wait_for(
             lock,
             std::chrono::milliseconds(timeout_ms),
             [&]() { return has_reply_ || !connected_.load(); }
@@ -190,7 +233,6 @@ public:
         if (!connected_.load()) {
             return RequestStatus::Disconnected;
         }
-        (void)done;
         return RequestStatus::Timeout;
     }
 
@@ -346,6 +388,222 @@ private:
     std::thread reader_thread_;
 };
 
+std::string summarize_reply_for_journal(const std::string& reply) {
+    auto parts = lab7::split_fields(reply, ';');
+    if (parts.size() >= 3 && parts[2] == "OK") {
+        return "OK";
+    }
+    if (parts.size() >= 4 && parts[2] == "ERR") {
+        return "ERR;" + parts[3];
+    }
+    return reply;
+}
+
+void print_formatted_reply(const std::string& op, const std::string& reply) {
+    print_console("[RES] " + reply + "\n");
+
+    if (op == "HISTORY") {
+        auto parts = lab7::split_fields(reply, ';');
+        if (parts.size() >= 4 && parts[2] == "OK") {
+            if (parts[3] == "EMPTY") {
+                print_console("  (history is empty)\n");
+            } else {
+                auto items = lab7::split_fields(parts[3], ',');
+                print_console("  --- Room History (" + std::to_string(items.size()) + " items) ---\n");
+                for (const auto& item : items) {
+                    if (!item.empty()) {
+                        print_console("    " + item + "\n");
+                    }
+                }
+            }
+        }
+    }
+}
+
+int run_interactive(const ClientConfig& cfg) {
+    std::string client_id = cfg.client_id;
+    if (client_id.empty()) {
+        std::cout << "Enter client ID (e.g. A, B, C): ";
+        std::getline(std::cin, client_id);
+        client_id = trim(client_id);
+        if (client_id.empty()) {
+            std::cerr << "[ERR] Client ID cannot be empty.\n";
+            return 1;
+        }
+    }
+    if (contains_forbidden_chars(client_id)) {
+        std::cerr << "[ERR] Client ID cannot contain ';', CR or LF.\n";
+        return 1;
+    }
+
+    std::cout << "=== ChatClient (Variant 6: ChatRooms) ===\n";
+    std::cout << "PID: " << GetCurrentProcessId()
+              << " | Client ID: " << client_id
+              << " | Target: " << cfg.host << ":" << cfg.port << "\n";
+
+    ChatSessionClient client(client_id);
+    if (!client.connect_and_start(cfg.host, cfg.port)) {
+        return 1;
+    }
+
+    std::cout << "[OK] Connected to " << cfg.host << ":" << cfg.port << "\n";
+    lab7::log_journal("client", client_id, "0", "CONNECT", "OK");
+
+    // Step 1: Mandatory HELLO handshake
+    std::string hello_id = std::to_string(client.next_request_id());
+    std::string hello_reply;
+    auto hello_st = client.send_request(
+        hello_id,
+        "REQ;" + hello_id + ";" + client_id + ";HELLO",
+        hello_reply
+    );
+    if (hello_st != RequestStatus::Ok) {
+        std::cerr << "[ERR] HELLO failed (timeout or disconnect; result unknown).\n";
+        lab7::log_journal("client", client_id, hello_id, "HELLO", "FAIL");
+        client.close();
+        return 1;
+    }
+
+    print_console("[RES] " + hello_reply + "\n");
+    auto hello_parts = lab7::split_fields(hello_reply, ';');
+    if (hello_parts.size() < 3 || hello_parts[2] != "OK") {
+        std::string err_code = (hello_parts.size() >= 4) ? hello_parts[3] : "UNKNOWN";
+        std::cerr << "[ERR] Server rejected HELLO: " << err_code << "\n";
+        lab7::log_journal("client", client_id, hello_id, "HELLO", "ERR;" + err_code);
+        client.close();
+        return 1;
+    }
+    lab7::log_journal("client", client_id, hello_id, "HELLO", "OK");
+    print_interactive_help();
+
+    // Step 2: Interactive command loop
+    std::string line;
+    while (client.is_connected()) {
+        print_console("> ");
+        if (!std::getline(std::cin, line)) {
+            break;
+        }
+        line = trim(line);
+        if (line.empty()) {
+            continue;
+        }
+        if (!client.is_connected()) {
+            print_console("[ERR] Not connected to server.\n");
+            break;
+        }
+
+        std::istringstream iss(line);
+        std::string cmd_raw;
+        iss >> cmd_raw;
+        std::string cmd = to_upper(cmd_raw);
+
+        if (cmd == "HELP" || cmd == "?") {
+            print_interactive_help();
+            continue;
+        }
+
+        std::string req_id;
+        std::string frame;
+        std::string log_op = cmd;
+        bool is_quit = false;
+
+        if (cmd == "RAW") {
+            std::string raw_rest;
+            std::getline(iss, raw_rest);
+            raw_rest = trim(raw_rest);
+            if (raw_rest.empty()) {
+                print_console("[ERR] Usage: RAW <exact_frame>\n");
+                continue;
+            }
+            frame = raw_rest;
+            auto raw_parts = lab7::split_fields(frame, ';');
+            req_id = (raw_parts.size() >= 2 && raw_parts[0] == "REQ") ? raw_parts[1] : "0";
+            log_op = "RAW";
+        } else if (cmd == "QUIT") {
+            req_id = std::to_string(client.next_request_id());
+            frame = "REQ;" + req_id + ";" + client_id + ";QUIT";
+            is_quit = true;
+        } else if (cmd == "PROBE" || cmd == "JOIN" || cmd == "LEAVE" || cmd == "HISTORY") {
+            std::string arg;
+            std::getline(iss, arg);
+            arg = trim(arg);
+            req_id = std::to_string(client.next_request_id());
+            if (arg.empty()) {
+                frame = "REQ;" + req_id + ";" + client_id + ";" + cmd;
+            } else {
+                if (contains_forbidden_chars(arg)) {
+                    print_console("[ERR] Argument cannot contain ';', CR or LF.\n");
+                    continue;
+                }
+                frame = "REQ;" + req_id + ";" + client_id + ";" + cmd + ";" + arg;
+                if (cmd != "PROBE") {
+                    log_op = cmd + "_" + arg;
+                }
+            }
+        } else if (cmd == "SEND") {
+            std::string msg_id;
+            std::string room;
+            std::string text;
+            iss >> msg_id >> room;
+            std::getline(iss, text);
+            text = trim(text);
+
+            req_id = std::to_string(client.next_request_id());
+            if (msg_id.empty() || room.empty()) {
+                frame = "REQ;" + req_id + ";" + client_id + ";SEND";
+            } else {
+                if (contains_forbidden_chars(msg_id) ||
+                    contains_forbidden_chars(room) ||
+                    contains_forbidden_chars(text)) {
+                    print_console("[ERR] Fields cannot contain ';', CR or LF.\n");
+                    continue;
+                }
+                frame = "REQ;" + req_id + ";" + client_id + ";SEND;" +
+                        msg_id + ";" + room + ";" + text;
+                log_op = "SEND_" + msg_id;
+            }
+        } else {
+            // Forward unrecognized commands so server returns ERR;UNKNOWN_OP (T4 validation)
+            req_id = std::to_string(client.next_request_id());
+            frame = "REQ;" + req_id + ";" + client_id + ";" + cmd;
+            std::string tok;
+            while (iss >> tok) {
+                if (!contains_forbidden_chars(tok)) {
+                    frame += ";" + tok;
+                }
+            }
+        }
+
+        std::string reply;
+        auto st = client.send_request(req_id, frame, reply);
+        if (st == RequestStatus::Ok) {
+            print_formatted_reply(cmd, reply);
+            lab7::log_journal("client", client_id, req_id, log_op,
+                              summarize_reply_for_journal(reply));
+            if (is_quit) {
+                break;
+            }
+        } else if (st == RequestStatus::FrameTooLarge) {
+            print_console("[ERR] Request exceeds maximum frame size (" +
+                          std::to_string(lab7::MAX_REQ_LEN) + " bytes).\n");
+            lab7::log_journal("client", client_id, req_id, log_op, "ERR;FRAME_TOO_LARGE");
+        } else if (st == RequestStatus::Timeout) {
+            print_console("[ERR] Request #" + req_id + " (" + cmd +
+                          ") timed out after " + std::to_string(kRequestTimeoutMs / 1000) +
+                          "s. Operation result is UNKNOWN.\n");
+            lab7::log_journal("client", client_id, req_id, log_op, "TIMEOUT_UNKNOWN");
+        } else {
+            print_console("[ERR] Connection lost during request #" + req_id + " (" + cmd +
+                          "). Operation result is UNKNOWN.\n");
+            lab7::log_journal("client", client_id, req_id, log_op, "DISCONNECTED_UNKNOWN");
+            break;
+        }
+    }
+
+    client.close();
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -355,18 +613,6 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (cfg.client_id.empty()) {
-        std::cout << "Enter client ID (e.g. A, B, C): ";
-        std::getline(std::cin, cfg.client_id);
-        if (cfg.client_id.empty()) {
-            std::cerr << "[ERR] Client ID cannot be empty.\n";
-            return 1;
-        }
-    }
-
-    std::cout << "=== ChatClient (Variant 6) ===\n";
-    std::cout << "PID: " << GetCurrentProcessId() << " | Client ID: " << cfg.client_id << "\n";
-
     WSADATA wsa{};
     int wsa_rc = WSAStartup(MAKEWORD(2, 2), &wsa);
     if (wsa_rc != 0) {
@@ -374,83 +620,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    ChatSessionClient client(cfg.client_id);
-    if (!client.connect_and_start(cfg.host, cfg.port)) {
-        WSACleanup();
-        return 1;
-    }
-
-    std::cout << "[OK] Connected to " << cfg.host << ":" << cfg.port << "\n";
-    lab7::log_journal("client", cfg.client_id, "0", "CONNECT", "OK");
-
-    // 1. Handshake: HELLO
-    std::string req_id = std::to_string(client.next_request_id());
-    std::string reply;
-    auto st = client.send_request(req_id, "REQ;" + req_id + ";" + cfg.client_id + ";HELLO", reply);
-    if (st != RequestStatus::Ok) {
-        std::cerr << "[ERR] HELLO failed (status=" << static_cast<int>(st) << ").\n";
-        lab7::log_journal("client", cfg.client_id, req_id, "HELLO", "FAIL");
-        client.close();
-        WSACleanup();
-        return 1;
-    }
-
-    std::cout << "[RES] " << reply << "\n";
-    auto hello_parts = lab7::split_fields(reply, ';');
-    if (hello_parts.size() < 3 || hello_parts[2] != "OK") {
-        std::string err_code = (hello_parts.size() >= 4) ? hello_parts[3] : "UNKNOWN";
-        std::cerr << "[ERR] Server rejected HELLO: " << err_code << "\n";
-        lab7::log_journal("client", cfg.client_id, req_id, "HELLO", "ERR;" + err_code);
-        client.close();
-        WSACleanup();
-        return 1;
-    }
-    lab7::log_journal("client", cfg.client_id, req_id, "HELLO", "OK");
-
-    // 2. Basic PROBE / QUIT loop
-    std::cout << "Ready. Supported: PROBE <token>, QUIT\n";
-    std::string input;
-    while (client.is_connected()) {
-        print_console("> ");
-        if (!std::getline(std::cin, input)) {
-            break;
-        }
-        if (input.empty()) continue;
-
-        if (input == "QUIT" || input == "quit") {
-            std::string qid = std::to_string(client.next_request_id());
-            std::string qrep;
-            auto qst = client.send_request(qid, "REQ;" + qid + ";" + cfg.client_id + ";QUIT", qrep);
-            if (qst == RequestStatus::Ok) {
-                print_console("[RES] " + qrep + "\n");
-                lab7::log_journal("client", cfg.client_id, qid, "QUIT", "OK");
-            }
-            break;
-        }
-
-        if (input.rfind("PROBE ", 0) == 0 || input.rfind("probe ", 0) == 0) {
-            std::string token = input.substr(6);
-            std::string pid_req = std::to_string(client.next_request_id());
-            std::string prep;
-            auto pst = client.send_request(
-                pid_req,
-                "REQ;" + pid_req + ";" + cfg.client_id + ";PROBE;" + token,
-                prep
-            );
-            if (pst == RequestStatus::Ok) {
-                print_console("[RES] " + prep + "\n");
-                lab7::log_journal("client", cfg.client_id, pid_req, "PROBE", prep);
-            } else if (pst == RequestStatus::Timeout) {
-                print_console("[ERR] PROBE timed out (result unknown).\n");
-                lab7::log_journal("client", cfg.client_id, pid_req, "PROBE", "TIMEOUT");
-            } else {
-                print_console("[ERR] Connection lost during PROBE (result unknown).\n");
-                break;
-            }
-        }
-    }
-
-    client.close();
+    int rc = run_interactive(cfg);
     WSACleanup();
-    return 0;
+    return rc;
 }
