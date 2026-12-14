@@ -48,6 +48,35 @@ namespace {
             return "ACK;" + entry.msg_id;
         }
 
+        std::string get_history(const std::string& room) const {
+            auto it = room_history_.find(room);
+            if (it == room_history_.end() || it->second.empty()) {
+                lab7::log_journal("helper", "SERVER", "0", "GET_" + room, "EMPTY");
+                std::cout << "[GET] room=" << room << " -> EMPTY\n";
+                return "DATA;EMPTY";
+            }
+
+            const auto& dq = it->second;
+            std::string payload = "DATA;";
+            size_t included = 0;
+
+            for (size_t i = 0; i < dq.size(); ++i) {
+                std::string item = dq[i].msg_id + ":" + dq[i].sender + ":" + dq[i].text;
+                std::string sep = (included > 0) ? "," : "";
+
+                // Контроль максимальної довжини кадру відповіді (включно з '\n')
+                if (payload.size() + sep.size() + item.size() + 1 > lab7::MAX_RES_LEN) {
+                    break;
+                }
+                payload += sep + item;
+                ++included;
+            }
+
+            lab7::log_journal("helper", "SERVER", "0", "GET_" + room, "OK_" + std::to_string(included));
+            std::cout << "[GET] room=" << room << " -> " << included << " item(s)\n";
+            return payload;
+        }
+
     private:
         bool append_to_csv(const HistoryEntry& entry) const {
             const std::string filename = "history.csv";
@@ -138,6 +167,15 @@ namespace {
 
             HistoryEntry entry{ parts[1], parts[2], parts[3], parts[4], parts[5] };
             return store.save_message(entry);
+        }
+
+        // GET;<room> -> DATA;<m1>:<sender1>:<text1>,... | DATA;EMPTY
+        if (op == "GET") {
+            if (parts.size() != 2 || parts[1].empty() || !lab7::is_valid_room(parts[1])) {
+                lab7::log_journal("helper", "SERVER", "0", "GET", "ERR;BAD_REQUEST");
+                return "ERR;BAD_REQUEST";
+            }
+            return store.get_history(parts[1]);
         }
 
         lab7::log_journal("helper", "SERVER", "0", op, "ERR;UNKNOWN_OP");
